@@ -1,0 +1,141 @@
+
+/* =====================================================
+   IMPERVIOUSNESS (%) BY SUB-BASIN
+   Dataset: ESA WorldCover 2020 (10 m)
+   Built-up class: 50
+   ===================================================== */
+
+// 1. Load ESA WorldCover 2020
+var lulc = ee.ImageCollection("ESA/WorldCover/v100")
+    .first()
+    .select('Map');
+
+// 2. Load district boundary
+var Lakki = ee.FeatureCollection(
+    "projects/lulc-giki-training/assets/District_Kohat"
+);
+
+// 3. Load sub-basin boundaries
+// REPLACE THIS PATH WITH YOUR ACTUAL SUB-BASIN ASSET
+var subbasins = ee.FeatureCollection(
+    "projects/lulc-giki-training/assets/Dam_Watershed_DaraAdam"
+);
+
+// 4. Clip land cover to district
+var lulcClipped = lulc.clip(Lakki);
+
+// 5. Identify built-up land (WorldCover class 50)
+// Other classes are treated as non-built-up.
+var builtUp = lulcClipped.eq(50).unmask(0);
+
+// 6. Calculate pixel areas in square metres
+var pixelArea = ee.Image.pixelArea();
+
+// Built-up area per pixel
+var builtUpArea = pixelArea
+    .multiply(builtUp)
+    .rename('Builtup_m2');
+
+// Total mapped area per pixel
+var totalArea = pixelArea
+    .rename('Total_m2');
+
+// Combine area bands
+var areaImage = builtUpArea.addBands(totalArea);
+
+
+/* 7. Calculate area totals for each sub-basin */
+
+var areaStats = areaImage.reduceRegions({
+    collection: subbasins,
+    reducer: ee.Reducer.sum(),
+    scale: 10,
+    tileScale: 4
+});
+
+/* 8. Calculate percentages safely */
+
+var imperviousResults = areaStats.map(function(feature) {
+
+    var builtValue = feature.get('Builtup_m2');
+    var totalValue = feature.get('Total_m2');
+
+    var builtArea = ee.Number(
+        ee.Algorithms.If(
+            ee.Algorithms.IsEqual(builtValue, null),
+            0,
+            builtValue
+        )
+    );
+
+    var totalArea = ee.Number(
+        ee.Algorithms.If(
+            ee.Algorithms.IsEqual(totalValue, null),
+            0,
+            totalValue
+        )
+    );
+
+    var percentage = ee.Algorithms.If(
+        totalArea.gt(0),
+        builtArea.divide(totalArea).multiply(100),
+        -999
+    );
+
+    return feature.set({
+        'Builtup_Area_km2': builtArea.divide(1e6),
+        'Subbasin_Area_km2': totalArea.divide(1e6),
+        'Impervious_pct': percentage
+    });
+});
+
+/* 9. Print results */
+
+imperviousResults.aggregate_array('Impervious_pct')
+    .evaluate(function(values) {
+      print('Imperviousness (%) by Sub-basin:', values);
+    });
+
+
+// 10. Display map layers
+Map.centerObject(Lakki, 10);
+
+Map.addLayer(
+    lulcClipped,
+    {
+        min: 10,
+        max: 100,
+        palette: [
+            '006400', 'ffbb22', 'ffff4c', 'f096ff',
+            'fa0000', 'b4b4b4', 'f0f0f0', '0064c8',
+            '0096a0', '00cf75', 'fae6a0'
+        ]
+    },
+    'ESA WorldCover 2020'
+);
+
+Map.addLayer(
+    subbasins,
+    {color: 'red'},
+    'Sub-basins'
+);
+
+Map.addLayer(
+    builtUp.selfMask(),
+    {palette: ['red']},
+    'Built-up Areas'
+);
+
+// 11. Export results as CSV to Google Drive
+Export.table.toDrive({
+    collection: imperviousResults,
+    description: 'Lakki_Subbasin_Imperviousness',
+    folder: 'GEE_Exports',
+    fileNamePrefix: 'Lakki_Subbasin_Imperviousness',
+    fileFormat: 'CSV',
+    selectors: [
+        'Subbasin_Area_km2',
+        'Builtup_Area_km2',
+        'Impervious_pct'
+    ]
+});
