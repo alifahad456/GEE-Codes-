@@ -1,0 +1,370 @@
+//CHECK DAM SUITABILITY ANALYSIS
+
+// PARAMETERS INCLUDED:
+// 1. DEM / Slope
+// 2. Flow Accumulation
+// 3. Stream Order
+// 4. Rainfall
+// 5. Land Cover
+
+ 
+// =====================================================
+// 1. IMPORT STUDY AREA
+// =====================================================
+
+var studyArea = ee.FeatureCollection(
+  'projects/lulc-giki-training/assets/Lakki_District'
+);
+
+Map.centerObject(studyArea, 9);
+Map.addLayer(studyArea, {}, 'Study Area');
+
+// =====================================================
+// 2. DEM & SLOPE
+// =====================================================
+
+var dem = ee.Image('USGS/SRTMGL1_003')
+            .clip(studyArea);
+
+var slope = ee.Terrain.slope(dem);
+
+Map.addLayer(dem,
+  {
+    min: 200,
+    max: 1200,
+    palette: ['blue', 'green', 'brown']
+  },
+  'DEM'
+);
+
+Map.addLayer(slope,
+  {
+    min: 0,
+    max: 30,
+    palette: ['green', 'yellow', 'red']
+  },
+  'Slope'
+);
+
+// =====================================================
+// 3. FLOW ACCUMULATION
+// =====================================================
+
+var flowAccum = ee.Image('WWF/HydroSHEDS/15ACC')
+                  .clip(studyArea);
+
+Map.addLayer(flowAccum,
+  {
+    min: 0,
+    max: 1000,
+    palette: ['white', 'blue', 'darkblue']
+  },
+  'Flow Accumulation'
+);
+
+// =====================================================
+// 4. STREAM EXTRACTION
+// =====================================================
+
+// Stream threshold
+var streams = flowAccum.gt(100);
+
+Map.addLayer(streams.selfMask(),
+  {palette: 'cyan'},
+  'Streams'
+);
+
+// =====================================================
+// 5. STREAM ORDER
+// =====================================================
+
+// Approximate stream order using flow accumulation
+
+var streamOrder = flowAccum.expression(
+  "(b(0) <= 100) ? 1" +
+  ": (b(0) <= 500) ? 2" +
+  ": (b(0) <= 2000) ? 3" +
+  ": 4"
+);
+
+Map.addLayer(streamOrder,
+  {
+    min: 1,
+    max: 4,
+    palette: ['yellow', 'orange', 'red', 'purple']
+  },
+  'Stream Order'
+);
+
+// =====================================================
+// 6. RAINFALL (CHIRPS)
+// =====================================================
+
+var rainfall = ee.ImageCollection(
+    'UCSB-CHG/CHIRPS/DAILY'
+  )
+  .filterDate('2020-01-01', '2020-12-31')
+  .select('precipitation')
+  .sum()
+  .clip(studyArea);
+
+Map.addLayer(rainfall,
+  {
+    min: 100,
+    max: 1000,
+    palette: ['yellow', 'blue', 'darkblue']
+  },
+  'Annual Rainfall'
+);
+
+// =====================================================
+// 7. LAND COVER
+// =====================================================
+
+var landcover = ee.ImageCollection(
+    'ESA/WorldCover/v200'
+  )
+  .first()
+  .clip(studyArea);
+
+Map.addLayer(landcover,
+  {
+    min: 10,
+    max: 100,
+    palette: [
+      '006400',
+      'ffbb22',
+      'ffff4c',
+      'f096ff',
+      'fa0000',
+      'b4b4b4',
+      'f0f0f0',
+      '0064c8',
+      '0096a0',
+      '00cf75',
+      'fae6a0'
+    ]
+  },
+  'Land Cover'
+);
+
+// =====================================================
+// 8. RECLASSIFICATION OF PARAMETERS
+// =====================================================
+
+// ---------- SLOPE SUITABILITY ----------
+
+var slopeSuit = slope.expression(
+  "(b('slope') <= 2) ? 1" +
+  ": (b('slope') <= 8) ? 5" +
+  ": (b('slope') <= 15) ? 4" +
+  ": (b('slope') <= 25) ? 2" +
+  ": 1"
+);
+
+// ---------- FLOW ACCUMULATION SUITABILITY ----------
+
+var flowSuit = flowAccum.expression(
+  "(b(0) <= 50) ? 1" +
+  ": (b(0) <= 200) ? 3" +
+  ": (b(0) <= 1000) ? 5" +
+  ": 4"
+);
+
+// ---------- STREAM ORDER SUITABILITY ----------
+
+var streamSuit = streamOrder.expression(
+  "(b(0) == 1) ? 5" +
+  ": (b(0) == 2) ? 5" +
+  ": (b(0) == 3) ? 4" +
+  ": 2"
+);
+
+// ---------- RAINFALL SUITABILITY ----------
+
+var rainSuit = rainfall.expression(
+  "(b(0) <= 200) ? 1" +
+  ": (b(0) <= 400) ? 3" +
+  ": (b(0) <= 700) ? 5" +
+  ": 4"
+);
+
+// ---------- LAND COVER SUITABILITY ----------
+
+// ESA WorldCover classes
+var lcSuit = landcover.remap(
+  [10,20,30,40,50,60,70,80,90,95,100],
+  [2,4,5,3,1,1,1,1,1,2,2]
+);
+
+// =====================================================
+// 9. WEIGHTED OVERLAY ANALYSIS
+// =====================================================
+
+// Suggested weights:
+// Flow Accumulation = 30%
+// Slope = 25%
+// Stream Order = 20%
+// Rainfall = 15%
+// Land Cover = 10%
+
+var suitability =
+      flowSuit.multiply(0.30)
+      .add(slopeSuit.multiply(0.25))
+      .add(streamSuit.multiply(0.20))
+      .add(rainSuit.multiply(0.15))
+      .add(lcSuit.multiply(0.10));
+
+// =====================================================
+// 10. CLASSIFY SUITABILITY
+// =====================================================
+
+var classified = suitability.expression(
+  "(b(0) <= 2) ? 1" +
+  ": (b(0) <= 3) ? 2" +
+  ": (b(0) <= 4) ? 3" +
+  ": 4"
+);
+
+// =====================================================
+// 11. EXTRACT HIGHLY SUITABLE AREAS (CLIPPED)
+// =====================================================
+
+// Mask highly suitable areas
+var highSuitable = classified.eq(4)
+  .selfMask()
+  .clip(studyArea);
+
+// Add to map
+Map.addLayer(
+  highSuitable,
+  {palette: 'darkgreen'},
+  'Highly Suitable Check Dam Sites (Clipped)'
+);
+
+// =====================================================
+// 12. VISUALIZE FINAL SUITABILITY MAP (CLIPPED)
+// =====================================================
+
+// Clip classified suitability to study area
+var classifiedClipped = classified.clip(studyArea);
+
+// Visualization parameters
+var suitVis = {
+  min: 1,
+  max: 4,
+  palette: [
+    'red',
+    'yellow',
+    'lightgreen',
+    'darkgreen'
+  ]
+};
+
+// Add clipped layer to map
+Map.addLayer(
+  classifiedClipped,
+  suitVis,
+  'Final Suitability Map (Clipped)'
+);
+
+// =====================================================
+// 13. EXPORT HIGHLY SUITABLE AREAS AS GEOTIFF
+// =====================================================
+
+// Strict mask for class 4
+var highSuitable = classified.eq(4)
+  .selfMask()
+  .clip(studyArea);
+
+// Export raster (recommended)
+Export.image.toDrive({
+  image: highSuitable,
+  description: 'Highly_Suitable_CheckDams_TIFF',
+  folder: 'GEE_Output',
+  fileNamePrefix: 'checkdam_high_suitability',
+  region: studyArea.geometry(),
+  scale: 30,
+  maxPixels: 1e13
+});
+
+// =====================================================
+// 14. COLOR LEGEND
+// =====================================================
+
+// Create legend panel
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-left',
+    padding: '8px 15px'
+  }
+});
+
+// Legend title
+var legendTitle = ui.Label({
+  value: 'Check Dam Suitability',
+  style: {
+    fontWeight: 'bold',
+    fontSize: '14px',
+    margin: '0 0 10px 0',
+    padding: '0'
+  }
+});
+
+legend.add(legendTitle);
+
+// Function to create legend row
+var makeRow = function(color, name) {
+
+  var colorBox = ui.Label({
+    style: {
+      backgroundColor: color,
+      padding: '8px',
+      margin: '0 0 4px 0'
+    }
+  });
+
+  var description = ui.Label({
+    value: name,
+    style: {
+      margin: '0 0 4px 6px'
+    }
+  });
+
+  return ui.Panel({
+    widgets: [colorBox, description],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  });
+};
+
+// Add legend items
+legend.add(makeRow('red', 'Unsuitable'));
+legend.add(makeRow('yellow', 'Low Suitability'));
+legend.add(makeRow('lightgreen', 'Moderate Suitability'));
+legend.add(makeRow('darkgreen', 'Highly Suitable'));
+
+// Add legend to map
+Map.add(legend);
+
+// =====================================================
+// 4A. EXPORT STREAMS AS KML
+// =====================================================
+
+// Convert stream raster to vector polygons
+var streamVectors = streams.selfMask().reduceToVectors({
+  geometry: studyArea.geometry(),
+  scale: 30,
+  geometryType: 'polygon',
+  eightConnected: true,
+  labelProperty: 'stream',
+  maxPixels: 1e13
+});
+
+// Export streams as KML
+Export.table.toDrive({
+  collection: streamVectors,
+  description: 'Streams_KML',
+  folder: 'GEE_Output',
+  fileNamePrefix: 'streams',
+  fileFormat: 'KML'
+});
