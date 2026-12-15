@@ -1,0 +1,228 @@
+
+/************************************************************
+ ERA5-Land Rainfall Extraction
+ Google Earth Engine JavaScript
+ Data: ERA5-Land Daily Aggregated
+ Variable: Total precipitation
+ Output: Daily, monthly and annual rainfall (mm)
+************************************************************/
+
+// ----------------------------------------------------------
+// 1. Define Area of Interest (AOI)
+// ----------------------------------------------------------
+
+// Option A: Import your shapefile as a GEE asset
+var aoi = ee.FeatureCollection(
+  'projects/lulc-giki-training/assets/District_Kohat'
+);
+
+// Option B: Draw polygon in the GEE map and use:
+// var aoi = geometry;
+
+
+// Display AOI
+Map.centerObject(aoi, 9);
+Map.addLayer(aoi, {color: 'red'}, 'Study Area');
+
+
+// ----------------------------------------------------------
+// 2. Define study period
+// ----------------------------------------------------------
+
+var startDate = '1996-01-01';
+var endDate   = '2025-12-31';  // Exclusive
+
+
+// ----------------------------------------------------------
+// 3. Load ERA5-Land Daily Aggregated dataset
+// ----------------------------------------------------------
+
+var era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+  .filterDate(startDate, endDate)
+  .filterBounds(aoi)
+  .select('total_precipitation_sum');
+
+print('Number of daily images', era5.size());
+
+// Display only the first 10 images
+print('ERA5 sample images', era5.limit(10));
+
+
+// ----------------------------------------------------------
+// 4. Convert precipitation from meters to millimeters
+// ----------------------------------------------------------
+
+var rainfall = era5.map(function(image) {
+
+  var rain_mm = image
+    .multiply(1000)
+    .rename('Rainfall_mm');
+
+  return rain_mm
+    .copyProperties(image, ['system:time_start'])
+    .set(
+      'date',
+      image.date().format('YYYY-MM-dd')
+    );
+
+});
+
+
+// ----------------------------------------------------------
+// 5. Extract daily rainfall for the AOI
+// ----------------------------------------------------------
+
+var dailyRainfall = rainfall.map(function(image) {
+
+  var stats = image.reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: aoi.geometry(),
+    scale: 11132,
+    maxPixels: 1e13,
+    tileScale: 4
+  });
+
+  return ee.Feature(null, {
+    'date': image.get('date'),
+    'rainfall_mm': stats.get('Rainfall_mm')
+  });
+
+});
+
+var dailyTable = ee.FeatureCollection(dailyRainfall);
+
+print('Daily rainfall', dailyTable.limit(10));
+
+
+// ----------------------------------------------------------
+// 6. Calculate monthly rainfall
+// ----------------------------------------------------------
+
+var start = ee.Date(startDate);
+var finish = ee.Date(endDate);
+
+var numberOfMonths = finish
+  .difference(start, 'month')
+  .round();
+
+var months = ee.List.sequence(
+  0,
+  numberOfMonths.subtract(1)
+);
+
+var monthlyRainfall = ee.FeatureCollection(
+  months.map(function(n) {
+
+    var monthStart = start.advance(n, 'month');
+    var monthEnd = monthStart.advance(1, 'month');
+
+    var monthlyImages = rainfall.filterDate(
+      monthStart,
+      monthEnd
+    );
+
+    // Sum daily rainfall to obtain monthly rainfall
+    var monthlyImage = monthlyImages.sum();
+
+    var monthlyStats = monthlyImage.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: aoi.geometry(),
+      scale: 11132,
+      maxPixels: 1e13,
+      tileScale: 4
+    });
+
+    return ee.Feature(null, {
+      'year': monthStart.get('year'),
+      'month': monthStart.get('month'),
+      'date': monthStart.format('YYYY-MM'),
+      'rainfall_mm': monthlyStats.get('Rainfall_mm')
+    });
+
+  })
+);
+
+print('Monthly rainfall', monthlyRainfall.limit(12));
+
+
+// ----------------------------------------------------------
+// 7. Calculate annual rainfall
+// ----------------------------------------------------------
+
+var years = ee.List.sequence(
+  ee.Date(startDate).get('year'),
+  ee.Date(endDate).advance(-1, 'day').get('year')
+);
+
+var annualRainfall = ee.FeatureCollection(
+  years.map(function(year) {
+
+    year = ee.Number(year);
+
+    var yearStart = ee.Date.fromYMD(year, 1, 1);
+    var yearEnd = yearStart.advance(1, 'year');
+
+    var annualImages = rainfall.filterDate(
+      yearStart,
+      yearEnd
+    );
+
+    // Sum daily rainfall to annual rainfall
+    var annualImage = annualImages.sum();
+
+    var annualStats = annualImage.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: aoi.geometry(),
+      scale: 11132,
+      maxPixels: 1e13,
+      tileScale: 4
+    });
+
+    return ee.Feature(null, {
+      'year': year,
+      'annual_rainfall_mm': annualStats.get('Rainfall_mm')
+    });
+
+  })
+);
+
+print('Annual rainfall', annualRainfall);
+
+
+// ----------------------------------------------------------
+// 8. Export daily rainfall CSV
+// ----------------------------------------------------------
+
+Export.table.toDrive({
+  collection: dailyTable,
+  description: 'ERA5_Daily_Rainfall',
+  folder: 'GEE_ERA5',
+  fileNamePrefix: 'ERA5_Daily_Rainfall',
+  fileFormat: 'CSV'
+});
+
+
+// ----------------------------------------------------------
+// 9. Export monthly rainfall CSV
+// ----------------------------------------------------------
+
+Export.table.toDrive({
+  collection: monthlyRainfall,
+  description: 'ERA5_Monthly_Rainfall',
+  folder: 'GEE_ERA5',
+  fileNamePrefix: 'ERA5_Monthly_Rainfall',
+  fileFormat: 'CSV'
+});
+
+
+// ----------------------------------------------------------
+// 10. Export annual rainfall CSV
+// ----------------------------------------------------------
+
+Export.table.toDrive({
+  collection: annualRainfall,
+  description: 'ERA5_Annual_Rainfall',
+  folder: 'GEE_ERA5',
+  fileNamePrefix: 'ERA5_Annual_Rainfall',
+  fileFormat: 'CSV'
+});
