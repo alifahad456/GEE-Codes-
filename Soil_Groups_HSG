@@ -1,0 +1,251 @@
+
+// ============================================================
+// HYDROLOGIC SOIL GROUP CLASSIFICATION (HSG)
+// Dataset: HiHydroSoil v2.0
+// Spatial Resolution: 250 metres
+// Classification: USDA Hydrologic Soil Groups
+// ============================================================
+
+
+// 1. IMPORT AREA OF INTEREST
+
+var AOI = ee.FeatureCollection(
+  'projects/lulc-giki-training/assets/DIK_District'
+);
+
+Map.centerObject(AOI, 10);
+Map.addLayer(AOI, {color: 'black'}, 'AOI Boundary');
+
+
+// 2. LOAD HYDROLOGIC SOIL GROUP DATASET
+
+var hsgRaw = ee.Image(
+  'projects/sat-io/open-datasets/HiHydroSoilv2_0/Hydrologic_Soil_Group_250m'
+).select(0);
+
+// Clip to AOI and mask invalid/background pixels
+var hsg = hsgRaw
+  .updateMask(hsgRaw.gte(1))
+  .clip(AOI);
+
+
+// 3. DEFINE HSG CLASSES
+
+// Original dataset classification values
+var classValues = [1, 2, 3, 4, 14, 24, 34];
+
+var classNames = [
+  'A - Low Runoff Potential',
+  'B - Moderately Low Runoff Potential',
+  'C - Moderately High Runoff Potential',
+  'D - High Runoff Potential',
+  'A/D - Dual Group',
+  'B/D - Dual Group',
+  'C/D - Dual Group'
+];
+
+var classColors = [
+  '1a9850',  // A - Green
+  '91cf60',  // B - Light green
+  'fee08b',  // C - Yellow
+  'd73027',  // D - Red
+  '4575b4',  // A/D - Blue
+  '74add1',  // B/D - Light blue
+  '984ea3'   // C/D - Purple
+];
+
+
+// 4. DISPLAY HSG MAP
+
+var hsgDisplay = hsg.remap(
+  classValues,
+  [1, 2, 3, 4, 5, 6, 7]
+);
+
+Map.addLayer(hsgDisplay, {
+  min: 1,
+  max: 7,
+  palette: classColors
+}, 'Hydrologic Soil Groups');
+
+
+// 5. CALCULATE AREA OF EACH HSG CLASS
+
+// Pixel area in km2, followed by HSG class band
+var areaImage = ee.Image.pixelArea()
+  .divide(1e6)
+  .rename('Area_km2')
+  .addBands(hsg.rename('HSG'));
+
+var areaStats = areaImage.reduceRegion({
+  reducer: ee.Reducer.sum().group({
+    groupField: 1,
+    groupName: 'HSG'
+  }),
+  geometry: AOI,
+  scale: 250,
+  maxPixels: 1e13,
+  tileScale: 4
+});
+
+
+// 6. CONVERT AREA STATISTICS INTO TABLE
+
+var groups = ee.List(areaStats.get('groups'));
+
+var areaTable = ee.FeatureCollection(
+  groups.map(function(item) {
+
+    var dict = ee.Dictionary(item);
+
+    var groupID = ee.Number(dict.get('HSG'));
+    var areaKm2 = ee.Number(dict.get('sum'));
+
+    var index = ee.List(classValues).indexOf(groupID);
+
+    return ee.Feature(null, {
+      'HSG_Code': groupID,
+      'Soil_Group': ee.List(classNames).get(index),
+      'Area_km2': areaKm2,
+      'Area_acres': areaKm2.multiply(247.105381),
+      'Area_percent': 0
+    });
+
+  })
+);
+
+
+// 7. CALCULATE PERCENTAGE OF TOTAL AREA
+
+var totalArea = ee.Number(
+  areaTable.aggregate_sum('Area_km2')
+);
+
+var areaTable = areaTable.map(function(feature) {
+
+  var area = ee.Number(feature.get('Area_km2'));
+
+  return feature.set(
+    'Area_percent',
+    area.divide(totalArea).multiply(100)
+  );
+
+});
+
+
+// 8. ROUND VALUES TO TWO DECIMAL PLACES
+
+var roundedTable = areaTable.map(function(feature) {
+
+  return feature.set({
+    'Area_km2': ee.Number(feature.get('Area_km2'))
+      .multiply(100).round().divide(100),
+
+    'Area_acres': ee.Number(feature.get('Area_acres'))
+      .multiply(100).round().divide(100),
+
+    'Area_percent': ee.Number(feature.get('Area_percent'))
+      .multiply(100).round().divide(100)
+  });
+
+});
+
+roundedTable = roundedTable.sort('Area_km2', false);
+
+
+// 9. DISPLAY TABULAR STATISTICS IN CONSOLE
+
+var soilTable = ui.Chart.feature.byFeature({
+  features: roundedTable,
+  xProperty: 'Soil_Group',
+  yProperties: ['Area_km2', 'Area_acres', 'Area_percent']
+})
+.setChartType('Table')
+.setOptions({
+  title: 'Hydrologic Soil Group Area Statistics',
+  allowHtml: true,
+  page: 'disable',
+  sort: 'disable'
+});
+
+print('HYDROLOGIC SOIL GROUP AREA STATISTICS', soilTable);
+
+
+// 10. NUMBER OF DISTINCT HSG CLASSES
+
+print(
+  'Total Number of HSG Classes:',
+  areaTable.size()
+);
+
+
+// 11. TOTAL CLASSIFIED AREA
+
+print(
+  'Total Classified Area (km2):',
+  totalArea.multiply(100).round().divide(100)
+);
+
+print(
+  'Total Classified Area (acres):',
+  totalArea.multiply(247.10538100)
+    .multiply(100).round().divide(100)
+);
+
+
+// 12. MAP LEGEND
+
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-left',
+    padding: '10px 12px',
+    backgroundColor: 'white'
+  }
+});
+
+legend.add(ui.Label({
+  value: 'HYDROLOGIC SOIL GROUPS',
+  style: {
+    fontWeight: 'bold',
+    fontSize: '14px',
+    margin: '0 0 8px 0'
+  }
+}));
+
+var descriptions = [
+  'A - High infiltration; low runoff',
+  'B - Moderate infiltration; low-moderate runoff',
+  'C - Restricted infiltration; moderate-high runoff',
+  'D - Very restricted infiltration; high runoff',
+  'A/D - A when drained; D when undrained',
+  'B/D - B when drained; D when undrained',
+  'C/D - C when drained; D when undrained'
+];
+
+for (var i = 0; i < classNames.length; i++) {
+
+  var colorBox = ui.Label('', {
+    backgroundColor: '#' + classColors[i],
+    padding: '8px',
+    margin: '0 8px 5px 0'
+  });
+
+  var description = ui.Label(descriptions[i], {
+    margin: '0 0 5px 0',
+    fontSize: '11px'
+  });
+
+  var row = ui.Panel({
+    widgets: [colorBox, description],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  });
+
+  legend.add(row);
+}
+
+Map.add(legend);
+
+
+// ============================================================
+// END OF SCRIPT
+// ============================================================
