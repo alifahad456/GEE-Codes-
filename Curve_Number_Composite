@@ -1,0 +1,167 @@
+// Load Land Cover Dataset (ESA WorldCover 2020, 10m resolution)
+var lulc = ee.ImageCollection("ESA/WorldCover/v100")
+            .first()
+            .select('Map');  
+
+// Load Soil Data (HWSD) - Contains Hydrologic Soil Groups (HSG)
+var soil = ee.Image("OpenLandMap/SOL/SOL_TEXTURE-CLASS_USDA-TT_M/v02");
+
+// Load Lakki Boundary
+var Lakki = ee.FeatureCollection("projects/lulc-giki-training/assets/Dam_Watershed_DaraAdam");
+
+// Clip datasets to boundary
+var lulcClipped = lulc.clip(Lakki);
+var soilClipped = soil.clip(Lakki);
+
+// Define CN values for Soil Group B (default assumption)
+var landcoverClasses = [10, 20, 30, 40, 50, 60, 70];  // LULC codes
+var curveNumbers = [55, 60, 69, 78, 92, 86, 100];  // Corresponding CN values (HSG-B)
+
+// Remap LULC to CN values
+var curveNumber = lulcClipped.remap(landcoverClasses, curveNumbers)
+                             .rename('Curve_Number')
+                             .clip(Lakki);
+
+// Define visualization parameters for CN
+var cnVis = {min: 30, max: 95, palette: [
+'00441B',
+'1B7837',
+'5AAE61',
+'A6DBA0',
+'D9F0D3',
+'FEE08B',
+'FDAE61',
+'F46D43',
+'D73027'
+]};
+
+// Center map and add CN layer
+Map.centerObject(Lakki, 10);
+Map.addLayer(curveNumber, cnVis, 'Curve Number (CN)');
+
+/* ==========================================
+   Calculate Composite / Weighted Curve Number
+   ========================================== */
+
+// Calculate pixel area in square metres
+var pixelArea = ee.Image.pixelArea()
+    .updateMask(curveNumber.mask())
+    .rename('area');
+
+// Multiply CN by pixel area
+var weightedCN = curveNumber
+    .multiply(pixelArea)
+    .rename('CN_x_area');
+
+// Sum CN × area and total area
+var stats = weightedCN.addBands(pixelArea)
+    .reduceRegion({
+      reducer: ee.Reducer.sum(),
+      geometry: Lakki.geometry(),
+      scale: 10,
+      maxPixels: 1e13,
+      tileScale: 4
+    });
+
+// Extract sums using the correct band names
+var sumCNArea = ee.Number(stats.get('CN_x_area'));
+var totalArea = ee.Number(stats.get('area'));
+
+// Calculate area-weighted composite CN
+var compositeCN = sumCNArea.divide(totalArea);
+
+// Print results in Console
+print('Total valid area (km²)', totalArea.divide(1e6));
+print('Area-weighted Composite CN', compositeCN);
+
+// ===============================
+// Add Curve Number Legend
+// ===============================
+
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-right',
+    padding: '8px 12px',
+    backgroundColor: 'white'
+  }
+});
+
+// Legend title
+legend.add(ui.Label({
+  value: 'Curve Number (CN)',
+  style: {
+    fontWeight: 'bold',
+    fontSize: '14px',
+    margin: '0 0 8px 0'
+  }
+}));
+
+// ===============================
+// Curve Number Legend
+// ===============================
+
+var legend = ui.Panel({
+  style: {
+    position: 'bottom-right',
+    padding: '8px',
+    width: '150px'
+  }
+});
+
+legend.add(ui.Label({
+  value: 'Curve Number (CN)',
+  style: {
+    fontWeight: 'bold',
+    fontSize: '14px',
+    margin: '0 0 8px 0'
+  }
+}));
+
+var colors = [
+  '00441B', '1B7837', '5AAE61',
+  'A6DBA0', 'D9F0D3', 'FEE08B',
+  'FDAE61', 'F46D43', 'D73027'
+];
+
+var labels = [
+  '30–40', '40–50', '50–60',
+  '60–70', '70–80', '80–85',
+  '85–90', '90–95', '95–100'
+];
+
+for (var i = 0; i < colors.length; i++) {
+  var colorBox = ui.Label('', {
+    backgroundColor: '#' + colors[i],
+    padding: '8px',
+    margin: '0 5px 4px 0'
+  });
+
+  var label = ui.Label(labels[i], {
+    margin: '0 0 4px 0',
+    fontSize: '12px'
+  });
+
+  legend.add(ui.Panel({
+    widgets: [colorBox, label],
+    layout: ui.Panel.Layout.Flow('horizontal')
+  }));
+}
+
+// Add legend to the map
+Map.add(legend);
+
+// Console confirmation
+print('Curve Number legend added to map.');
+
+
+// Export Curve Number raster to Google Drive
+Export.image.toDrive({
+  image: curveNumber,
+  description: 'Curve_Number_Lakki',
+  folder: 'GEE_Exports',  // Change this to your desired folder
+  fileNamePrefix: 'Curve_Number_Lakki',
+  region: Lakki.geometry(),
+  scale: 10,  // Match ESA WorldCover resolution (10m)
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
