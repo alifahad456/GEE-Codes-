@@ -1,0 +1,367 @@
+
+/***************************************************************
+ RESERVOIR STORAGE VOLUME CALCULATOR
+ Google Earth Engine | Preliminary assessment
+
+ Inputs:
+ 1. Upstream catchment boundary (uploaded asset)
+ 2. Minimum and maximum water levels (metres)
+ 3. DEM: Copernicus GLO-30
+
+ Outputs:
+ - Area at each water level (m2 and ha)
+ - Incremental volume (m3)
+ - Cumulative storage volume (m3, acre-ft, US gallons)
+ - CSV export to Google Drive
+****************************************************************/
+
+
+// =============================================================
+// 1. USER INPUTS — EDIT THESE
+// =============================================================
+
+// Replace with your uploaded catchment asset path.
+var catchment = ee.FeatureCollection(
+  'projects/lulc-giki-training/assets/Dam_Watershed_DaraAdam'
+);
+
+var minLevel = 751.7;  // Minimum water level (m)
+var maxLevel = 766.7;  // Maximum water level (m)
+var interval = 1;    // Vertical interval (m)
+
+var scale = 30;      // Copernicus DEM nominal resolution (m)
+
+// Optional map display settings.
+var showElevationBands = true;
+
+
+// =============================================================
+// 2. LOAD DEM
+// =============================================================
+
+var demCollection = ee.ImageCollection(
+  'COPERNICUS/DEM/GLO30_2024_1'
+);
+
+var dem = demCollection
+  .mosaic()
+  .select('DEM')
+  .rename('elevation');
+
+var catchmentGeom = catchment.geometry();
+
+// Clip DEM to the uploaded catchment.
+dem = dem.clip(catchmentGeom);
+
+Map.centerObject(catchment, 12);
+
+Map.addLayer(
+  dem,
+  {
+    min: minLevel - 20,
+    max: maxLevel + 20,
+    palette: ['08306b', '41b6c4', 'ffffbf', 'd7191c']
+  },
+  'Elevation DEM'
+);
+
+Map.addLayer(
+  catchment.style({
+    color: 'ffffff',
+    fillColor: '00000000',
+    width: 2
+  }),
+  {},
+  'Upstream Catchment'
+);
+
+var elevationStats = dem.reduceRegion({
+  reducer: ee.Reducer.minMax(),
+  geometry: catchmentGeom,
+  scale: scale,
+  maxPixels: 1e10,
+  tileScale: 4
+});
+
+print('Catchment minimum elevation (m)',
+      elevationStats.get('elevation_min'));
+
+print('Catchment maximum elevation (m)',
+      elevationStats.get('elevation_max'));
+      
+// =============================================================
+// 3. VALIDATE INPUTS
+// =============================================================
+
+if (maxLevel <= minLevel) {
+  throw new Error(
+    'Maximum water level must be greater than minimum water level.'
+  );
+}
+
+if (interval <= 0 || interval !== 1) {
+  throw new Error(
+    'This version requires a positive interval of exactly 1 metre.'
+  );
+}
+
+var numberOfSteps = Math.round(
+  (maxLevel - minLevel) / interval
+);
+
+if (Math.abs(
+  numberOfSteps * interval - (maxLevel - minLevel)
+) > 0.001) {
+  throw new Error(
+    'The water-level range must be divisible by the interval.'
+  );
+}
+
+
+// =============================================================
+// 4. CALCULATE INUNDATED AREA AT EACH WATER LEVEL
+// =============================================================
+
+// Area is estimated from DEM pixels at or below the water level.
+// IMPORTANT: This assumes those pixels are hydraulically connected
+// to the reservoir. See the limitations below.
+
+var pixelArea = ee.Image.pixelArea();
+
+var calculateArea = function(level) {
+
+  var inundationMask = dem.lte(ee.Number(level));
+
+  var areaImage = pixelArea
+    .updateMask(inundationMask)
+    .rename('area');
+
+  var result = areaImage.reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: catchmentGeom,
+    scale: scale,
+    maxPixels: 1e10,
+    tileScale: 4
+  });
+
+  return ee.Number(result.get('area', 0));
+};
+
+
+// =============================================================
+// 5. BUILD AREA-ELEVATION-STORAGE TABLE
+// =============================================================
+
+var levels = ee.List.sequence(
+  minLevel,
+  maxLevel,
+  interval
+);
+
+// Calculate area at every level.
+var areaValues = levels.map(function(level) {
+  return calculateArea(level);
+});
+
+// Build table. Storage at minimum level is the reference = 0.
+var indices = ee.List.sequence(0, numberOfSteps);
+
+var storageTable = ee.FeatureCollection(
+  indices.map(function(i) {
+
+    i = ee.Number(i);
+
+    var level = ee.Number(minLevel)
+      .add(i.multiply(interval));
+
+    var area = ee.Number(areaValues.get(i));
+
+    var previousArea = ee.Number(
+      ee.Algorithms.If(
+        i.eq(0),
+        0,
+        areaValues.get(i.subtract(1))
+      )
+    );
+
+    // Average-end-area method for each 1 m interval.
+    var incrementalVolume = ee.Number(
+      ee.Algorithms.If(
+        i.eq(0),
+        0,
+        previousArea.add(area)
+          .divide(2)
+          .multiply(interval)
+      )
+    );
+
+    var cumulativeVolume = ee.Number(
+      ee.List(
+        areaValues.slice(1, i.add(1))
+      ).size()
+    );
+
+    // Sum volumes from the minimum level up to this level.
+    var cumulativeStorage = ee.Number(
+      ee.List.sequence(1, i).iterate(
+        function(j, total) {
+          j = ee.Number(j);
+
+          var a0 = ee.Number(areaValues.get(j.subtract(1)));
+          var a1 = ee.Number(areaValues.get(j));
+
+          var volume = a0.add(a1)
+            .divide(2)
+            .multiply(interval);
+
+          return ee.Number(total).add(volume);
+        },
+        0
+      )
+    );
+
+    return ee.Feature(null, {
+      water_level_m: level,
+      inundated_area_m2: area,
+      inundated_area_ha: area.divide(10000),
+      interval_volume_m3: incrementalVolume,
+      cumulative_storage_m3: cumulativeStorage,
+      cumulative_storage_acre_ft:
+        cumulativeStorage.divide(1233.48184),
+      cumulative_storage_US_gallons:
+        cumulativeStorage.multiply(264.172052)
+    });
+  })
+);
+
+storageTable.aggregate_array('water_level_m')
+  .zip(storageTable.aggregate_array('cumulative_storage_m3'))
+  .zip(storageTable.aggregate_array('cumulative_storage_acre_ft'))
+  .evaluate(function(rows) {
+
+    print('Contour (m) | Storage (m3) | Storage (acre-ft)');
+
+    rows.forEach(function(row) {
+
+      print(
+        row[0][0] + ' m | ' +
+        Number(row[0][1]).toLocaleString('en-US', {
+          maximumFractionDigits: 2
+        }) + ' m³ | ' +
+        Number(row[1]).toLocaleString('en-US', {
+          maximumFractionDigits: 2
+        }) + ' acre-ft'
+      );
+
+    });
+  });
+
+print(
+  'Estimated storage between selected levels (m3)',
+  storageTable.aggregate_sum('interval_volume_m3')
+);
+
+// =============================================================
+// 5A. PRINT WATER SURFACE AREA AT EACH CONTOUR
+// =============================================================
+
+storageTable.aggregate_array('water_level_m')
+  .zip(storageTable.aggregate_array('inundated_area_m2'))
+  .evaluate(function(rows) {
+
+    print('Contour (m) | Water Surface Area (m2) | Area (acres)');
+
+    rows.forEach(function(row) {
+
+      var area_m2 = Number(row[1]);
+      var area_acres = area_m2 / 4046.8564224;
+
+      print(
+        row[0] + ' m | ' +
+        area_m2.toLocaleString('en-US', {
+          maximumFractionDigits: 2
+        }) + ' m² | ' +
+        area_acres.toLocaleString('en-US', {
+          maximumFractionDigits: 2
+        }) + ' acres'
+      );
+
+    });
+  });
+  
+// =============================================================
+// 6. DISPLAY THE ESTIMATED INUNDATION AT MAXIMUM LEVEL
+// =============================================================
+
+var inundation = dem.lte(maxLevel).selfMask();
+
+Map.addLayer(
+  inundation,
+  {palette: ['00bfff']},
+  'Estimated area below maximum water level'
+);
+
+
+// =============================================================
+// 7. OPTIONAL: DISPLAY 1 m ELEVATION ZONES
+// =============================================================
+
+// These are elevation-band polygons in raster form, not true
+// vector contour lines. Exporting every contour as a vector can
+// be computationally expensive at catchment scale.
+
+if (showElevationBands) {
+
+  var elevationBands = dem.floor()
+    .toInt16()
+    .rename('elevation_band');
+
+  Map.addLayer(
+    elevationBands,
+    {
+      min: minLevel,
+      max: maxLevel,
+      palette: [
+        '313695', '4575b4', '74add1', 'abd9e9',
+        'e0f3f8', 'ffffbf', 'fee090', 'fdae61',
+        'f46d43', 'd73027', 'a50026'
+      ]
+    },
+    '1 m Elevation Bands',
+    false
+  );
+}
+
+
+// =============================================================
+// 8. EXPORT RESULTS TO GOOGLE DRIVE AS CSV
+// =============================================================
+
+Export.table.toDrive({
+  collection: storageTable,
+  description: 'Reservoir_Storage_Area_Elevation',
+  folder: 'GEE_Reservoir_Results',
+  fileNamePrefix: 'reservoir_storage_table',
+  fileFormat: 'CSV',
+  selectors: [
+    'water_level_m',
+    'inundated_area_m2',
+    'inundated_area_ha',
+    'interval_volume_m3',
+    'cumulative_storage_m3',
+    'cumulative_storage_acre_ft',
+    'cumulative_storage_US_gallons'
+  ]
+});
+
+
+// =============================================================
+// 9. SUMMARY
+// =============================================================
+
+print('Minimum water level (m)', minLevel);
+print('Maximum water level (m)', maxLevel);
+print('Elevation interval (m)', interval);
+print('DEM nominal scale (m)', scale);
+print('DEM source', 'Copernicus GLO-30');
+print('Storage results are preliminary estimates.');
